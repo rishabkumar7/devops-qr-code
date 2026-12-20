@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Local environment files
+.env
+
+# Terraform: downloaded modules/providers, state, and saved plans.
+# .terraform.lock.hcl is committed on purpose so provider versions stay pinned.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
