@@ -31,3 +31,40 @@ module "eks" {
 
   tags = merge({ Terraform = "true", Environment = var.environment }, var.tags)
 }
+
+# Installs the AWS Load Balancer Controller, which creates AWS load balancers
+# for your Kubernetes Ingresses and Services
+module "eks_blueprints_addons" {
+  source  = "aws-ia/eks-blueprints-addons/aws"
+  version = "~> 1.25"
+
+  cluster_name      = module.eks.cluster_name
+  cluster_endpoint  = module.eks.cluster_endpoint
+  cluster_version   = module.eks.cluster_version
+  oidc_provider_arn = module.eks.oidc_provider_arn
+
+  # Wait for the worker nodes, so the controller has somewhere to run
+  create_delay_dependencies = [for group in module.eks.eks_managed_node_groups : group.node_group_arn]
+
+  observability_tag = null # turns off the module's usage telemetry
+
+  enable_aws_load_balancer_controller = true
+
+  aws_load_balancer_controller = {
+    wait = true # only finish once the controller is running
+
+    # Set directly because pods can't look these up from the node
+    set = [
+      {
+        name  = "vpcId"
+        value = module.vpc.vpc_id
+      },
+      {
+        name  = "region"
+        value = var.aws_region
+      }
+    ]
+  }
+
+  tags = merge({ Terraform = "true", Environment = var.environment }, var.tags)
+}

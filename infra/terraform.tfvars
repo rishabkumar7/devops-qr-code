@@ -18,3 +18,7 @@ enable_nat_gateway = true
 environment = "dev"
 
 tags = {}
+
+frontend_bucket_name = "qr-code-frontend-997229934832"
+qr_bucket_name       = "qr-code-images-997229934832"
+api_repository_name  = "qr-code-api"

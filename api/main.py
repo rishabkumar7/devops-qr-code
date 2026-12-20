@@ -11,10 +11,8 @@ load_dotenv()
 
 app = FastAPI()
 
-# Allowing CORS for local testing
-origins = [
-    "http://localhost:3000"
-]
+# Sites allowed to call this API (comma-separated); defaults to local testing
+origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
 
 app.add_middleware(
     CORSMiddleware,
@@ -31,6 +29,12 @@ s3 = boto3.client(
     aws_secret_access_key=os.getenv("AWS_SECRET_KEY"))
 
 bucket_name = os.getenv("BUCKET_NAME")  # Add your bucket name here
+
+
+# Used by Kubernetes and the load balancer to check the API is up
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
 
 
 @app.post("/generate-qr/")
@@ -57,7 +61,7 @@ async def generate_qr(url: str):
     try:
         # Upload to S3
         s3.put_object(Bucket=bucket_name, Key=file_name,
-                      Body=img_byte_arr, ContentType='image/png', ACL='public-read')
+                      Body=img_byte_arr, ContentType='image/png')
 
         # Build a browser-reachable URL from the public endpoint
         s3_public_url = os.getenv("S3_PUBLIC_URL")

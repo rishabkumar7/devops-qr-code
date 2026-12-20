@@ -71,3 +71,18 @@ variable "node_desired_size" {
   description = "Desired number of worker nodes"
   type        = number
 }
+
+variable "frontend_bucket_name" {
+  description = "Globally unique name of the S3 bucket for the front end"
+  type        = string
+}
+
+variable "api_repository_name" {
+  description = "Name of the ECR repository for the API image"
+  type        = string
+}
+
+variable "qr_bucket_name" {
+  description = "Globally unique name of the S3 bucket for generated QR codes"
+  type        = string
+}
