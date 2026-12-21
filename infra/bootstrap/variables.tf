@@ -14,3 +14,9 @@ variable "github_repo" {
   type        = string
   default     = "Lavale1012/devops-qr-code-proj"
 }
+
+variable "frontend_bucket_name" {
+  description = "Website bucket CI can deploy to. Must match frontend_bucket_name in infra/terraform.tfvars"
+  type        = string
+  default     = "qr-code-frontend-997229934832"
+}

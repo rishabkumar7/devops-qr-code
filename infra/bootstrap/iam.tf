@@ -38,3 +38,34 @@ module "github_plan_role" {
     Purpose   = "github-actions"
   }
 }
+
+# Lets the front-end pipeline upload the website.
+module "github_deploy_role" {
+  source  = "terraform-aws-modules/iam/aws//modules/iam-role"
+  version = "~> 6.0"
+
+  name            = "qr-code-github-deploy"
+  use_name_prefix = false
+
+  # Only jobs in the "production" environment can use this role, and those wait
+  # for approval. Pull requests can't use it.
+  enable_github_oidc = true
+  oidc_subjects      = ["${var.github_repo}:environment:production"]
+
+  create_inline_policy = true
+  inline_policy_permissions = {
+    ListFrontendBucket = {
+      actions   = ["s3:ListBucket"]
+      resources = ["arn:aws:s3:::${var.frontend_bucket_name}"]
+    }
+    UploadFrontend = {
+      actions   = ["s3:PutObject", "s3:DeleteObject"]
+      resources = ["arn:aws:s3:::${var.frontend_bucket_name}/*"]
+    }
+  }
+
+  tags = {
+    Terraform = "true"
+    Purpose   = "github-actions"
+  }
+}

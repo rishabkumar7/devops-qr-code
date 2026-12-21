@@ -1,14 +1,16 @@
 # QR Code Generator: CI/CD on AWS with GitHub Actions and Terraform
 
 [![Terraform-CI](https://github.com/Lavale1012/devops-qr-code-proj/actions/workflows/terraform-ci.yml/badge.svg?branch=main)](https://github.com/Lavale1012/devops-qr-code-proj/actions/workflows/terraform-ci.yml)
-[![Python application](https://github.com/Lavale1012/devops-qr-code-proj/actions/workflows/api-ci.yml/badge.svg?branch=main)](https://github.com/Lavale1012/devops-qr-code-proj/actions/workflows/api-ci.yml)
+[![API-CI](https://github.com/Lavale1012/devops-qr-code-proj/actions/workflows/api-ci.yml/badge.svg?branch=main)](https://github.com/Lavale1012/devops-qr-code-proj/actions/workflows/api-ci.yml)
+[![Frontend-CI](https://github.com/Lavale1012/devops-qr-code-proj/actions/workflows/frontend-ci.yml/badge.svg?branch=main)](https://github.com/Lavale1012/devops-qr-code-proj/actions/workflows/frontend-ci.yml)
 
 A small web app that turns URLs into QR codes, used as the workload for a DevOps pipeline. Every pull request is linted, validated and planned against AWS, **with no AWS keys stored in GitHub**.
 
 ## Highlights
 
 - **Keyless AWS access:** GitHub Actions signs in through OIDC and gets short-lived credentials.
-- **Limited CI permissions:** the pipeline's AWS role is read-only, apart from the Terraform state lock.
+- **Limited CI permissions:** pull requests get a read-only AWS role, apart from the Terraform state lock. A separate deploy role can only change the website's files.
+- **Approved deployments:** the front end goes live after a merge to `main` and a manual approval.
 - **Infrastructure as code:** Terraform defines the network, Kubernetes cluster, image registry, storage and IAM roles.
 - **Protected `main`:** changes need a pull request and a passing status check. Force pushes are blocked.
 
@@ -16,7 +18,7 @@ A small web app that turns URLs into QR codes, used as the workload for a DevOps
 
 ## The pipeline
 
-Two workflows run on every pull request to `main`, and again after each merge.
+Three workflows run on every pull request to `main`, and again after each merge. After a merge, the front-end workflow also deploys.
 
 ```mermaid
 flowchart LR
@@ -27,7 +29,9 @@ flowchart LR
     L --> P
     V --> P
     P <-->|OIDC, read-only role| AWS[(AWS)]
-    PR --> PL[flake8] --> PT[pytest]
+    PR --> AL[API: Ruff, pytest] --> AD[API: Docker build]
+    PR --> FC[Front end: ESLint, build, Docker]
+    FC -->|main only| PF[Preflight] --> AP{Approval} --> D[Deploy to S3]
 ```
 
 ### Infrastructure: [`terraform-ci.yml`](.github/workflows/terraform-ci.yml)
@@ -43,8 +47,21 @@ The first three jobs run in parallel. `plan` starts only if all three pass, so c
 
 ### API: [`api-ci.yml`](.github/workflows/api-ci.yml)
 
-- **flake8** fails the build on syntax errors and undefined names, and reports style and complexity issues.
-- **pytest** runs the API tests.
+- **Ruff** catches syntax errors, undefined names and unused code.
+- **pytest** runs the API tests with the S3 upload replaced, so they need no AWS access.
+- **Docker** builds the image, starts it and checks `/health`.
+
+### Front end: [`frontend-ci.yml`](.github/workflows/frontend-ci.yml)
+
+| Job | Runs on | What it does |
+| --- | --- | --- |
+| `frontend-lint` | Every change | ESLint with the Next.js rules |
+| `frontend-build` | Every change | Builds the static site |
+| `frontend-docker` | Every change | Builds the image, starts it and checks the page loads |
+| `preflight` | `main` only | Checks that the website bucket exists and the API is healthy |
+| `deploy` | `main` only, after approval | Builds with the live API address, uploads to S3 and checks the site |
+
+If the infrastructure is down, `preflight` leaves a notice and the deployment is skipped. To deploy once it is back, open **Actions → Frontend-CI → Run workflow**.
 
 ## Design decisions
 
@@ -52,8 +69,9 @@ The first three jobs run in parallel. `plan` starts only if all three pass, so c
 | --- | --- |
 | OIDC instead of access keys | There is no long-lived secret to leak or rotate. Only workflows in this repository can use the role. |
 | Read-only role for `plan` | A pull request can preview infrastructure changes but cannot make them. |
+| Deploy role tied to the `production` environment | Only an approved job can change the live site, and it can touch nothing else. |
 | Remote state in S3 | State is versioned, encrypted and locked, so runs cannot overwrite each other. |
-| Separate [`bootstrap`](infra/bootstrap) stack | The state bucket and CI role survive when the main stack is destroyed. |
+| Separate [`bootstrap`](infra/bootstrap) stack | The state bucket and CI roles survive when the main stack is destroyed. |
 | IAM role for the API pods | Pods upload QR codes without access keys, and can write only to the QR code folder. |
 
 ## Architecture
@@ -68,23 +86,25 @@ flowchart LR
 
 | Path | Contents |
 | --- | --- |
-| [`.github/workflows`](.github/workflows) | CI pipelines |
+| [`.github/workflows`](.github/workflows) | CI and deployment pipelines |
 | [`infra`](infra) | Terraform for AWS |
-| [`infra/bootstrap`](infra/bootstrap) | One-time setup: state bucket and CI role |
+| [`infra/bootstrap`](infra/bootstrap) | One-time setup: state bucket and CI roles |
 | [`k8s`](k8s) | Kubernetes manifests for the API |
 | [`api`](api), [`front-end-nextjs`](front-end-nextjs) | Application code and Dockerfiles |
 | [`scripts/destroy.sh`](scripts/destroy.sh) | Ordered AWS teardown with a `--dry-run` mode |
 
 ## Status and next steps
 
-Continuous integration is in place. Deployment is still manual, and automating it is the next milestone.
+Continuous integration is in place, and the front end has a deployment pipeline. The API is still deployed by hand, and automating that is the next milestone.
 
 - [x] Format, lint, validate and plan jobs for Terraform
 - [x] Keyless AWS authentication from GitHub Actions
-- [ ] Get the API test suite passing in CI
+- [x] Lint, test and Docker checks for the API
+- [x] Lint, build and Docker checks for the front end
+- [x] Front-end deployment to S3, with manual approval
 - [ ] Build the API image and push it to ECR
 - [ ] Apply Terraform after merge, with manual approval
-- [ ] Deploy to EKS automatically
+- [ ] Deploy the API to EKS automatically
 - [ ] Add monitoring
 
 ## Run it yourself

@@ -1,4 +1,4 @@
-name: Terraform-CI
+name: Terraform-CI-CD
 
 on:
   push:
@@ -66,9 +66,25 @@ jobs:
       - name: Terraform validate
         run: terraform validate
 
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.14.6
+
+      - name: Terraform test
+        run: terraform test
   plan:
     name: plan
-    needs: [format, lint, validate]
+    needs: [format, lint, validate, test]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

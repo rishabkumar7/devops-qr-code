@@ -1,0 +1,216 @@
+name: Frontend-CI-CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: # deploy by hand, e.g. after recreating the infrastructure
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: front-end-nextjs
+
+env:
+  NODE_VERSION: "20.19.4" # keep in step with front-end-nextjs/Dockerfile
+  AWS_REGION: us-east-1
+  BUCKET: qr-code-frontend-997229934832 # frontend_bucket_name in infra/terraform.tfvars
+  CLUSTER: qr-code-cluster # cluster_name in infra/terraform.tfvars
+
+jobs:
+  lint:
+    name: frontend-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: front-end-nextjs/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: ESLint
+        run: npm run lint
+
+  build:
+    name: frontend-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: front-end-nextjs/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Only proves the site builds. The deploy job builds again with the real API address.
+      - name: Build static site
+        run: npm run build
+        env:
+          STATIC_EXPORT: "true"
+          NEXT_PUBLIC_API_URL: http://localhost:8000
+
+      - name: Check the page was generated
+        run: grep -q "QR Code Generator" out/index.html
+
+  docker:
+    name: frontend-docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Build image
+        run: docker build --build-arg NEXT_PUBLIC_API_URL=http://localhost:8000 -t qr-code-frontend:${{ github.sha }} .
+
+      - name: Start container and check the page
+        run: |
+          docker run -d --name frontend -p 3000:3000 qr-code-frontend:${{ github.sha }}
+          page=$(curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-all-errors http://localhost:3000)
+          grep -q "QR Code Generator" <<< "$page"
+
+      - name: Show container logs
+        if: failure()
+        run: docker logs frontend
+
+  # Is there somewhere to deploy to? Runs before the approval, so nobody is
+  # asked to approve a deploy while the infrastructure is down.
+  preflight:
+    name: preflight
+    needs: [lint, build, docker]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write # lets the job request a login token from GitHub
+    defaults:
+      run:
+        working-directory: . # nothing is checked out here
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+      api_url: ${{ steps.check.outputs.api_url }}
+    steps:
+      - name: Configure AWS credentials (read-only)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Find the bucket and the API
+        id: check
+        run: |
+          skip() {
+            echo "::notice title=Deploy skipped::$1"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          # Anything other than "it doesn't exist" is a real problem, so fail
+          fail() {
+            echo "::error title=Preflight failed::$1"
+            exit 1
+          }
+
+          if ! out=$(aws s3api head-bucket --bucket "$BUCKET" 2>&1); then
+            case "$out" in
+              *"(404)"*) skip "The bucket $BUCKET doesn't exist. Create the infrastructure, then run this workflow by hand." ;;
+              *) fail "Could not check the bucket: $out" ;;
+            esac
+          fi
+
+          # The load balancer's address changes every time it is recreated, so find it by its tags
+          arns=$(aws resourcegroupstaggingapi get-resources \
+            --resource-type-filters elasticloadbalancing:loadbalancer \
+            --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" "Key=ingress.k8s.aws/stack,Values=qr-code/api" \
+            --query "ResourceTagMappingList[].ResourceARN" --output text)
+          arn=$(grep -o "arn:[^[:space:]]*" <<< "$arns" | head -n 1 || true)
+          [ -n "$arn" ] || skip "The API has no load balancer. Deploy the API, then run this workflow by hand."
+
+          if ! dns=$(aws elbv2 describe-load-balancers --load-balancer-arns "$arn" \
+            --query "LoadBalancers[0].DNSName" --output text 2>&1); then
+            case "$dns" in
+              *LoadBalancerNotFound*) skip "The API's load balancer was deleted. Deploy the API, then run this workflow by hand." ;;
+              *) fail "Could not look up the load balancer: $dns" ;;
+            esac
+          fi
+
+          curl --fail --silent --show-error --max-time 10 --retry 5 --retry-delay 5 --retry-all-errors \
+            "http://$dns/health" || skip "The API isn't healthy at http://$dns/health. Fix it, then run this workflow by hand."
+
+          echo "api_url=http://$dns" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: deploy
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: # waits for approval, and is the only place the deploy role works
+      name: production
+      url: ${{ steps.site.outputs.url }}
+    concurrency:
+      group: frontend-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: front-end-nextjs/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Next.js writes the API address into the files, so it has to be known at build time
+      - name: Build static site
+        run: npm run build
+        env:
+          STATIC_EXPORT: "true"
+          NEXT_PUBLIC_API_URL: ${{ needs.preflight.outputs.api_url }}
+
+      - name: Configure AWS credentials (deploy)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Assets first, so a page never points at files that aren't there yet.
+      # Their names change with their contents, so browsers can keep them forever.
+      - name: Upload to S3
+        run: |
+          aws s3 sync out/_next/static "s3://$BUCKET/_next/static" --cache-control "public,max-age=31536000,immutable"
+          aws s3 sync out "s3://$BUCKET" --exclude "_next/static/*" --cache-control "no-cache" --delete
+
+      - name: Check the live site
+        id: site
+        run: |
+          url="http://$BUCKET.s3-website-$AWS_REGION.amazonaws.com"
+          page=$(curl --fail --silent --show-error --retry 5 --retry-delay 2 --retry-all-errors "$url")
+          grep -q "QR Code Generator" <<< "$page"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
